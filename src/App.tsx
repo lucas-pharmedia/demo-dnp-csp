@@ -1,0 +1,265 @@
+import React, { useEffect, useState } from 'react';
+
+type SizeKey = '4x6' | '3.5x5' | '5x7' | '5x5' | '2x6';
+
+interface SizeSpec {
+  label: string;
+  width: number;
+  height: number;
+  hint: string;
+}
+
+const SIZE_SPECS: Record<SizeKey, SizeSpec> = {
+  '4x6':   { label: '4×6 (PC)',     width: 1844, height: 1240, hint: '標準 4×6 相紙（直向 1200×1800 會自動旋轉）' },
+  '3.5x5': { label: '3.5×5 (L)',    width: 1548, height: 1088, hint: 'L 尺寸相紙（直向 1050×1500 會自動旋轉）' },
+  '5x7':   { label: '5×7 (2L)',     width: 1548, height: 2138, hint: '2L 大尺寸直向' },
+  '5x5':   { label: '5×5 方形',     width: 1548, height: 1540, hint: 'DP-DS620 專用方形' },
+  '2x6':   { label: '2×6 拍貼雙條', width: 1844, height: 1240, hint: '以 4×6 滿版對切成兩條 2×6' },
+};
+
+interface PrinterStatus {
+  connected: boolean;
+  statusText: string;
+  isIdle: boolean;
+  isPrinting: boolean;
+  remainingSheets: number;
+}
+
+declare global {
+  interface Window {
+    dnpApi: {
+      getStatus: () => Promise<PrinterStatus>;
+      printImage: (payload: {
+        rgbBuffer: Uint8Array;
+        width: number;
+        height: number;
+        sizeKey: SizeKey;
+        matte: boolean;
+        copies: number;
+      }) => Promise<{ ok: boolean; message: string }>;
+    };
+  }
+}
+
+export default function App() {
+  const [status, setStatus] = useState<PrinterStatus>({
+    connected: false,
+    statusText: '偵測中...',
+    isIdle: false,
+    isPrinting: false,
+    remainingSheets: -1,
+  });
+  const [sizeKey, setSizeKey] = useState<SizeKey>('4x6');
+  const [matte, setMatte] = useState(false);
+  const [imageUrl, setImageUrl] = useState<string | null>(null);
+  const [isSending, setIsSending] = useState(false);
+  const [log, setLog] = useState<string>('');
+
+  // 每 2 秒偵測一次印表機狀態
+  useEffect(() => {
+    const fetchStatus = async () => {
+      try {
+        const res = await window.dnpApi.getStatus();
+        setStatus(res);
+      } catch {
+        setStatus((prev) => ({ ...prev, connected: false, statusText: '無法取得狀態' }));
+      }
+    };
+    fetchStatus();
+    const timer = setInterval(fetchStatus, 2000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (imageUrl) URL.revokeObjectURL(imageUrl);
+    setImageUrl(URL.createObjectURL(file));
+    setLog('');
+  };
+
+  // 將圖片透過 Canvas 轉成指定像素的 RGB 24-bit Buffer（含直向自動旋轉 90 度）
+  const convertToRgbBuffer = (
+    url: string,
+    targetW: number,
+    targetH: number
+  ): Promise<Uint8Array> => {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return reject(new Error('Canvas 初始化失敗'));
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, targetW, targetH);
+
+        // 當原圖為直向 (高 > 寬) 而目標為橫向 (寬 > 高) 時，自動旋轉 90 度
+        const isImgPortrait = img.height > img.width;
+        const isTargetLandscape = targetW > targetH;
+        const needRotate = isImgPortrait && isTargetLandscape;
+
+        ctx.save();
+        if (needRotate) {
+          ctx.translate(targetW / 2, targetH / 2);
+          ctx.rotate(Math.PI / 2);
+          const scale = Math.max(targetH / img.width, targetW / img.height);
+          const drawW = img.width * scale;
+          const drawH = img.height * scale;
+          ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+        } else {
+          const scale = Math.max(targetW / img.width, targetH / img.height);
+          const drawW = img.width * scale;
+          const drawH = img.height * scale;
+          const dx = (targetW - drawW) / 2;
+          const dy = (targetH - drawH) / 2;
+          ctx.drawImage(img, dx, dy, drawW, drawH);
+        }
+        ctx.restore();
+
+        const rgba = ctx.getImageData(0, 0, targetW, targetH).data;
+        const rgb = new Uint8Array(targetW * targetH * 3);
+        for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
+          rgb[j] = rgba[i];         // R
+          rgb[j + 1] = rgba[i + 1]; // G
+          rgb[j + 2] = rgba[i + 2]; // B
+        }
+        resolve(rgb);
+      };
+      img.onerror = () => reject(new Error('圖片讀取失敗'));
+      img.src = url;
+    });
+  };
+
+  const handlePrint = async () => {
+    if (!imageUrl) return;
+    setIsSending(true);
+    setLog('正在轉換影像並傳送至印表機...');
+    try {
+      const spec = SIZE_SPECS[sizeKey];
+      const rgbBuffer = await convertToRgbBuffer(imageUrl, spec.width, spec.height);
+      const res = await window.dnpApi.printImage({
+        rgbBuffer,
+        width: spec.width,
+        height: spec.height,
+        sizeKey,
+        matte,
+        copies: 1,
+      });
+      setLog(res.message);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setLog(`發生錯誤: ${msg}`);
+    } finally {
+      setIsSending(false);
+    }
+  };
+
+  const currentSpec = SIZE_SPECS[sizeKey];
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 p-6 flex flex-col items-center">
+      <div className="w-full max-w-2xl space-y-6">
+        {/* 頂部狀態列 */}
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <span
+              className={`h-3 w-3 rounded-full ${
+                !status.connected
+                  ? 'bg-red-500'
+                  : status.isPrinting
+                  ? 'bg-amber-400 animate-pulse'
+                  : status.isIdle
+                  ? 'bg-emerald-400'
+                  : 'bg-orange-500'
+              }`}
+            />
+            <div>
+              <div className="text-sm font-semibold">{status.statusText}</div>
+              <div className="text-xs text-slate-400">
+                剩餘相紙：{status.remainingSheets >= 0 ? `${status.remainingSheets} 張` : '--'}
+              </div>
+            </div>
+          </div>
+          <span className="text-xs px-2.5 py-1 rounded bg-slate-800 text-slate-300">
+            DP-DS620 USB
+          </span>
+        </div>
+
+        {/* 尺寸與覆膜設定 */}
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-slate-200">1. 選擇列印尺寸</h2>
+            <span className="text-xs text-sky-400">
+              輸出像素：{currentSpec.width} × {currentSpec.height} px
+            </span>
+          </div>
+
+          <div className="grid grid-cols-5 gap-2">
+            {(Object.keys(SIZE_SPECS) as SizeKey[]).map((key) => (
+              <button
+                key={key}
+                onClick={() => setSizeKey(key)}
+                className={`py-2 px-2 rounded-lg text-xs font-medium border transition ${
+                  sizeKey === key
+                    ? 'bg-sky-600 border-sky-500 text-white'
+                    : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                }`}
+              >
+                {SIZE_SPECS[key].label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center justify-between pt-2 border-t border-slate-800">
+            <span className="text-xs text-slate-400">{currentSpec.hint}</span>
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={matte}
+                onChange={(e) => setMatte(e.target.checked)}
+                className="rounded border-slate-600"
+              />
+              霧面保護膜 (Matte)
+            </label>
+          </div>
+        </div>
+
+        {/* 上傳與預覽區 */}
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+          <h2 className="text-sm font-semibold text-slate-200">2. 上傳照片</h2>
+          <input
+            type="file"
+            accept="image/*"
+            onChange={handleFileChange}
+            className="block w-full text-xs text-slate-400 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:bg-slate-800 file:text-slate-200 hover:file:bg-slate-700"
+          />
+
+          {imageUrl && (
+            <div className="bg-slate-950 rounded-lg p-3 flex justify-center border border-slate-800">
+              <img
+                src={imageUrl}
+                alt="Preview"
+                className="max-h-72 object-contain rounded"
+              />
+            </div>
+          )}
+
+          <button
+            onClick={handlePrint}
+            disabled={!imageUrl || !status.connected || isSending || status.isPrinting}
+            className="w-full py-3 rounded-lg font-semibold text-sm bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 transition"
+          >
+            {isSending ? '傳送中...' : status.isPrinting ? '印表機列印中...' : '立即列印'}
+          </button>
+
+          {log && (
+            <p className="text-xs text-center text-slate-300 pt-1">{log}</p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
