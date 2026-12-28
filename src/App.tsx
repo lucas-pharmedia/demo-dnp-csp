@@ -51,6 +51,8 @@ export default function App() {
   });
   const [sizeKey, setSizeKey] = useState<SizeKey>('4x6');
   const [matte, setMatte] = useState(false);
+  const [flipH, setFlipH] = useState(true);
+  const [flipV, setFlipV] = useState(false);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [isSending, setIsSending] = useState(false);
   const [log, setLog] = useState<string>('');
@@ -78,11 +80,13 @@ export default function App() {
     setLog('');
   };
 
-  // 將圖片透過 Canvas 轉成指定像素的 RGB 24-bit Buffer（含直向自動旋轉 90 度）
-  const convertToRgbBuffer = (
+  // 將圖片透過 Canvas 轉成 Windows BMP/DIB 24-bit (BGR) Buffer（含直向自動旋轉 90 度與翻轉校正）
+  const convertToBgrBuffer = (
     url: string,
     targetW: number,
-    targetH: number
+    targetH: number,
+    mirrorH: boolean,
+    mirrorV: boolean
   ): Promise<Uint8Array> => {
     return new Promise((resolve, reject) => {
       const img = new Image();
@@ -120,13 +124,20 @@ export default function App() {
         ctx.restore();
 
         const rgba = ctx.getImageData(0, 0, targetW, targetH).data;
-        const rgb = new Uint8Array(targetW * targetH * 3);
-        for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
-          rgb[j] = rgba[i];         // R
-          rgb[j + 1] = rgba[i + 1]; // G
-          rgb[j + 2] = rgba[i + 2]; // B
+        const bgr = new Uint8Array(targetW * targetH * 3);
+
+        for (let y = 0; y < targetH; y++) {
+          const srcY = mirrorV ? targetH - 1 - y : y;
+          for (let x = 0; x < targetW; x++) {
+            const srcX = mirrorH ? targetW - 1 - x : x;
+            const srcIdx = (srcY * targetW + srcX) * 4;
+            const dstIdx = (y * targetW + x) * 3;
+            bgr[dstIdx] = rgba[srcIdx + 2];     // B
+            bgr[dstIdx + 1] = rgba[srcIdx + 1]; // G
+            bgr[dstIdx + 2] = rgba[srcIdx];     // R
+          }
         }
-        resolve(rgb);
+        resolve(bgr);
       };
       img.onerror = () => reject(new Error('圖片讀取失敗'));
       img.src = url;
@@ -139,7 +150,7 @@ export default function App() {
     setLog('正在轉換影像並傳送至印表機...');
     try {
       const spec = SIZE_SPECS[sizeKey];
-      const rgbBuffer = await convertToRgbBuffer(imageUrl, spec.width, spec.height);
+      const rgbBuffer = await convertToBgrBuffer(imageUrl, spec.width, spec.height, flipH, flipV);
       const res = await window.dnpApi.printImage({
         rgbBuffer,
         width: spec.width,
@@ -213,17 +224,37 @@ export default function App() {
             ))}
           </div>
 
-          <div className="flex items-center justify-between pt-2 border-t border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800">
             <span className="text-xs text-slate-400">{currentSpec.hint}</span>
-            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={matte}
-                onChange={(e) => setMatte(e.target.checked)}
-                className="rounded border-slate-600"
-              />
-              霧面保護膜 (Matte)
-            </label>
+            <div className="flex items-center gap-4">
+              <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={flipH}
+                  onChange={(e) => setFlipH(e.target.checked)}
+                  className="rounded border-slate-600"
+                />
+                水平翻轉
+              </label>
+              <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={flipV}
+                  onChange={(e) => setFlipV(e.target.checked)}
+                  className="rounded border-slate-600"
+                />
+                垂直翻轉
+              </label>
+              <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={matte}
+                  onChange={(e) => setMatte(e.target.checked)}
+                  className="rounded border-slate-600"
+                />
+                霧面保護膜 (Matte)
+              </label>
+            </div>
           </div>
         </div>
 
