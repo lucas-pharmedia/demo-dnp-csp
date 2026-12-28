@@ -8,10 +8,6 @@ out/
 release/
 build/
 
-# DNP 專有 SDK 檔案（若不想把原廠 DLL 推上 Git 建議保留這行）
-resources/*.dll
-resources/*.Dll
-resources/*.lib
 
 # 環境變數
 .env
