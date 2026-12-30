@@ -2,6 +2,7 @@ import { app, BrowserWindow, ipcMain, shell } from 'electron';
 import path from 'path';
 import fs from 'fs';
 import { getPrinterStatus, printRgbImage, PrintJobOptions } from './dnpPrinter';
+import { listWindowsPrinters, printViaWindowsDriver, WinDriverPrintOptions } from './winDriverPrinter';
 import { getLogFilePath, getRecentLogs, logError, logInfo, logWarn } from './logger';
 
 let mainWindow: BrowserWindow | null = null;
@@ -22,7 +23,7 @@ function createWindow() {
 
   mainWindow = new BrowserWindow({
     width: 900,
-    height: 820,
+    height: 840,
     webPreferences: {
       preload: preloadPath,
       contextIsolation: true,
@@ -43,7 +44,6 @@ function createWindow() {
   });
 
   wc.on('console-message', (_event, level, message, line, sourceId) => {
-    // Electron level: 0=verbose, 1=info, 2=warning, 3=error
     if (level >= 3) {
       logError('RENDERER_CONSOLE', message, { sourceId, line });
     } else if (level === 2) {
@@ -134,6 +134,24 @@ app.whenReady().then(() => {
       return printRgbImage(payload);
     } catch (err) {
       logError('IPC', 'dnp:print-image 執行失敗', err);
+      throw err;
+    }
+  });
+
+  ipcMain.handle('dnp:list-win-printers', async () => {
+    try {
+      return await listWindowsPrinters();
+    } catch (err) {
+      logError('IPC', 'dnp:list-win-printers 執行失敗', err);
+      throw err;
+    }
+  });
+
+  ipcMain.handle('dnp:print-win-driver', async (_event, payload: WinDriverPrintOptions) => {
+    try {
+      return await printViaWindowsDriver(payload);
+    } catch (err) {
+      logError('IPC', 'dnp:print-win-driver 執行失敗', err);
       throw err;
     }
   });
