@@ -10,4 +10,8 @@ contextBridge.exposeInMainWorld('dnpApi', {
     matte?: boolean;
     copies?: number;
   }) => ipcRenderer.invoke('dnp:print-image', payload),
+  getLogs: () => ipcRenderer.invoke('dnp:get-logs'),
+  openLogFolder: () => ipcRenderer.invoke('dnp:open-log-folder'),
+  logRenderer: (level: 'INFO' | 'WARN' | 'ERROR', message: string, detail?: unknown) =>
+    ipcRenderer.send('dnp:renderer-log', level, message, detail),
 });

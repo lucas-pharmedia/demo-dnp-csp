@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 
 type SizeKey = '4x6' | '3.5x5' | '5x7' | '5x5' | '2x6';
 
@@ -33,7 +33,7 @@ interface PrinterStatus {
 
 declare global {
   interface Window {
-    dnpApi: {
+    dnpApi?: {
       getStatus: () => Promise<PrinterStatus>;
       printImage: (payload: {
         rgbBuffer: Uint8Array;
@@ -43,6 +43,9 @@ declare global {
         matte: boolean;
         copies: number;
       }) => Promise<{ ok: boolean; message: string }>;
+      getLogs: () => Promise<{ logFilePath: string; lines: string[] }>;
+      openLogFolder: () => Promise<{ ok: boolean; path: string; error?: string }>;
+      logRenderer: (level: 'INFO' | 'WARN' | 'ERROR', message: string, detail?: unknown) => void;
     };
   }
 }
@@ -63,15 +66,68 @@ export default function App() {
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [isSending, setIsSending] = useState(false);
   const [log, setLog] = useState<string>('');
+  const [showLogs, setShowLogs] = useState(false);
+  const [logLines, setLogLines] = useState<string[]>([]);
+  const [logFilePath, setLogFilePath] = useState<string>('');
+
+  const bridgeReady = typeof window !== 'undefined' && !!window.dnpApi;
+
+  const refreshLogs = useCallback(async () => {
+    if (!window.dnpApi) return;
+    try {
+      const res = await window.dnpApi.getLogs();
+      setLogFilePath(res.logFilePath);
+      setLogLines(res.lines);
+    } catch (err) {
+      console.error('讀取診斷日誌失敗', err);
+    }
+  }, []);
+
+  // 全域前端未捕捉錯誤紀錄
+  useEffect(() => {
+    const onError = (event: ErrorEvent) => {
+      window.dnpApi?.logRenderer('ERROR', `window.onerror: ${event.message}`, {
+        filename: event.filename,
+        lineno: event.lineno,
+        colno: event.colno,
+      });
+    };
+    const onRejection = (event: PromiseRejectionEvent) => {
+      window.dnpApi?.logRenderer('ERROR', 'unhandledrejection', String(event.reason));
+    };
+    window.addEventListener('error', onError);
+    window.addEventListener('unhandledrejection', onRejection);
+    return () => {
+      window.removeEventListener('error', onError);
+      window.removeEventListener('unhandledrejection', onRejection);
+    };
+  }, []);
 
   // 每 2 秒偵測一次印表機狀態
   useEffect(() => {
+    if (!window.dnpApi) {
+      setStatus({
+        connected: false,
+        statusText: '找不到 window.dnpApi（Preload 未載入或非 Electron 環境）',
+        isIdle: false,
+        isPrinting: false,
+        remainingSheets: -1,
+      });
+      return;
+    }
+
     const fetchStatus = async () => {
       try {
-        const res = await window.dnpApi.getStatus();
+        const res = await window.dnpApi!.getStatus();
         setStatus(res);
-      } catch {
-        setStatus((prev) => ({ ...prev, connected: false, statusText: '無法取得狀態' }));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        window.dnpApi?.logRenderer('ERROR', '前端輪詢 getStatus 失敗', msg);
+        setStatus((prev) => ({
+          ...prev,
+          connected: false,
+          statusText: `無法取得狀態: ${msg}`,
+        }));
       }
     };
     fetchStatus();
@@ -79,12 +135,23 @@ export default function App() {
     return () => clearInterval(timer);
   }, []);
 
+  useEffect(() => {
+    if (showLogs) {
+      refreshLogs();
+    }
+  }, [showLogs, refreshLogs]);
+
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     if (imageUrl) URL.revokeObjectURL(imageUrl);
     setImageUrl(URL.createObjectURL(file));
     setLog('');
+    window.dnpApi?.logRenderer('INFO', '使用者選取圖片', {
+      name: file.name,
+      sizeBytes: file.size,
+      type: file.type,
+    });
   };
 
   // 將圖片透過 Canvas 轉成 Windows BMP/DIB 24-bit (BGR) Buffer
@@ -98,6 +165,7 @@ export default function App() {
     saturationVal: number
   ): Promise<Uint8Array> => {
     return new Promise((resolve, reject) => {
+      const t0 = performance.now();
       const img = new Image();
       img.onload = () => {
         const canvas = document.createElement('canvas');
@@ -161,15 +229,29 @@ export default function App() {
             bgr[dstIdx + 2] = gammaLut[rgba[srcIdx]];     // R
           }
         }
+
+        const elapsedMs = Math.round(performance.now() - t0);
+        window.dnpApi?.logRenderer('INFO', '影像轉換完成', {
+          src: `${img.width}x${img.height}`,
+          target: `${targetW}x${targetH}`,
+          needRotate,
+          gamma: gammaVal,
+          brightness: brightnessVal,
+          saturation: saturationVal,
+          elapsedMs,
+        });
         resolve(bgr);
       };
-      img.onerror = () => reject(new Error('圖片讀取失敗'));
+      img.onerror = () => {
+        window.dnpApi?.logRenderer('ERROR', '圖片讀取失敗 (img.onerror)');
+        reject(new Error('圖片讀取失敗'));
+      };
       img.src = url;
     });
   };
 
   const handlePrint = async () => {
-    if (!imageUrl) return;
+    if (!imageUrl || !window.dnpApi) return;
     setIsSending(true);
     setLog('正在轉換影像並傳送至印表機...');
     try {
@@ -191,9 +273,12 @@ export default function App() {
         copies: 1,
       });
       setLog(res.message);
+      if (showLogs) refreshLogs();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
+      window.dnpApi?.logRenderer('ERROR', 'handlePrint 發生例外', msg);
       setLog(`發生錯誤: ${msg}`);
+      if (showLogs) refreshLogs();
     } finally {
       setIsSending(false);
     }
@@ -204,6 +289,14 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 p-6 flex flex-col items-center">
       <div className="w-full max-w-2xl space-y-6">
+        {!bridgeReady && (
+          <div className="bg-red-950/70 border border-red-700 text-red-200 rounded-xl p-4 text-xs">
+            ⚠️ 偵測不到 Electron Preload 橋接介面（<code>window.dnpApi</code>）。若你是直接用瀏覽器開啟
+            <code>localhost:5173</code>，無法呼叫印表機；若是在 Electron 視窗看到此訊息，請檢查
+            <code>electron/preload.ts</code> 是否成功編譯。
+          </div>
+        )}
+
         {/* 頂部狀態列 */}
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex items-center justify-between">
           <div className="flex items-center gap-3">
@@ -314,7 +407,7 @@ export default function App() {
                 max="1.60"
                 step="0.02"
                 value={gamma}
-                onChange={(e) => setGamma( parseFloat(e.target.value) )}
+                onChange={(e) => setGamma(parseFloat(e.target.value))}
                 className="w-full accent-sky-500"
               />
             </label>
@@ -385,6 +478,50 @@ export default function App() {
             <p className="text-xs text-center text-slate-300 pt-1">{log}</p>
           )}
         </div>
+
+        {/* 診斷日誌面板 */}
+        {bridgeReady && (
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <button
+                onClick={() => setShowLogs((v) => !v)}
+                className="text-xs font-semibold text-slate-300 hover:text-white flex items-center gap-2"
+              >
+                <span>{showLogs ? '▼' : '▶'}</span>
+                <span>診斷日誌 (app.log)</span>
+              </button>
+              <div className="flex gap-2">
+                {showLogs && (
+                  <button
+                    onClick={refreshLogs}
+                    className="px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
+                  >
+                    重新整理
+                  </button>
+                )}
+                <button
+                  onClick={() => window.dnpApi?.openLogFolder()}
+                  className="px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-sky-400 border border-slate-700"
+                >
+                  開啟 Log 資料夾
+                </button>
+              </div>
+            </div>
+
+            {showLogs && (
+              <div className="space-y-2">
+                {logFilePath && (
+                  <div className="text-[11px] text-slate-500 font-mono truncate">
+                    檔案位置：{logFilePath}
+                  </div>
+                )}
+                <pre className="bg-slate-950 border border-slate-800 rounded-lg p-3 text-[11px] font-mono text-slate-300 max-h-60 overflow-auto whitespace-pre-wrap break-all">
+                  {logLines.length > 0 ? logLines.join('\n') : '目前尚無日誌紀錄'}
+                </pre>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
