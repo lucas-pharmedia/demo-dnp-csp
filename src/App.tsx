@@ -10,11 +10,17 @@ interface SizeSpec {
 }
 
 const SIZE_SPECS: Record<SizeKey, SizeSpec> = {
-  '4x6':   { label: '4×6 (PC)',     width: 1844, height: 1240, hint: '標準 4×6 相紙（直向 1200×1800 會自動旋轉）' },
-  '3.5x5': { label: '3.5×5 (L)',    width: 1548, height: 1088, hint: 'L 尺寸相紙（直向 1050×1500 會自動旋轉）' },
-  '5x7':   { label: '5×7 (2L)',     width: 1548, height: 2138, hint: '2L 大尺寸直向' },
+  '4x6':   { label: '4×6 (PC)',     width: 1844, height: 1240, hint: '標準 4×6 相紙（直向照片會自動旋轉）' },
+  '3.5x5': { label: '3.5×5 (L)',    width: 1548, height: 1088, hint: 'L 尺寸相紙（直向照片會自動旋轉）' },
+  '5x7':   { label: '5×7 (2L)',     width: 1548, height: 2138, hint: '2L 大尺寸（橫向照片會自動旋轉）' },
   '5x5':   { label: '5×5 方形',     width: 1548, height: 1540, hint: 'DP-DS620 專用方形' },
   '2x6':   { label: '2×6 拍貼雙條', width: 1844, height: 1240, hint: '以 4×6 滿版對切成兩條 2×6' },
+};
+
+const DEFAULT_COLOR_TUNING = {
+  gamma: 1.2,
+  brightness: 1.05,
+  saturation: 1.1,
 };
 
 interface PrinterStatus {
@@ -51,8 +57,9 @@ export default function App() {
   });
   const [sizeKey, setSizeKey] = useState<SizeKey>('4x6');
   const [matte, setMatte] = useState(false);
-  const [flipH, setFlipH] = useState(true);
-  const [flipV, setFlipV] = useState(false);
+  const [gamma, setGamma] = useState(DEFAULT_COLOR_TUNING.gamma);
+  const [brightness, setBrightness] = useState(DEFAULT_COLOR_TUNING.brightness);
+  const [saturation, setSaturation] = useState(DEFAULT_COLOR_TUNING.saturation);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [isSending, setIsSending] = useState(false);
   const [log, setLog] = useState<string>('');
@@ -80,13 +87,15 @@ export default function App() {
     setLog('');
   };
 
-  // 將圖片透過 Canvas 轉成 Windows BMP/DIB 24-bit (BGR) Buffer（含直向自動旋轉 90 度與翻轉校正）
+  // 將圖片透過 Canvas 轉成 Windows BMP/DIB 24-bit (BGR) Buffer
+  // 含直橫向自動旋轉 90 度、水平鏡像校正（對齊熱昇華印字頭方向）與色彩補償
   const convertToBgrBuffer = (
     url: string,
     targetW: number,
     targetH: number,
-    mirrorH: boolean,
-    mirrorV: boolean
+    gammaVal: number,
+    brightnessVal: number,
+    saturationVal: number
   ): Promise<Uint8Array> => {
     return new Promise((resolve, reject) => {
       const img = new Image();
@@ -100,12 +109,17 @@ export default function App() {
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(0, 0, targetW, targetH);
 
-        // 當原圖為直向 (高 > 寬) 而目標為橫向 (寬 > 高) 時，自動旋轉 90 度
+        // 當原圖與目標紙張直橫方向不同時，自動旋轉 90 度
         const isImgPortrait = img.height > img.width;
         const isTargetLandscape = targetW > targetH;
-        const needRotate = isImgPortrait && isTargetLandscape;
+        const isImgLandscape = img.width > img.height;
+        const isTargetPortrait = targetH > targetW;
+        const needRotate =
+          (isImgPortrait && isTargetLandscape) ||
+          (isImgLandscape && isTargetPortrait);
 
         ctx.save();
+        ctx.filter = `brightness(${brightnessVal}) saturate(${saturationVal})`;
         if (needRotate) {
           ctx.translate(targetW / 2, targetH / 2);
           ctx.rotate(Math.PI / 2);
@@ -123,18 +137,28 @@ export default function App() {
         }
         ctx.restore();
 
+        // 預先建立 256 階 Gamma 查表，避免在像素迴圈中重複計算次方
+        const gammaLut = new Uint8Array(256);
+        const invGamma = 1 / gammaVal;
+        for (let i = 0; i < 256; i++) {
+          gammaLut[i] = Math.min(
+            255,
+            Math.max(0, Math.round(255 * Math.pow(i / 255, invGamma)))
+          );
+        }
+
         const rgba = ctx.getImageData(0, 0, targetW, targetH).data;
         const bgr = new Uint8Array(targetW * targetH * 3);
 
+        // 固定套用水平鏡像 + BGR 通道順序以符合 SendImageData 座標與格式
         for (let y = 0; y < targetH; y++) {
-          const srcY = mirrorV ? targetH - 1 - y : y;
           for (let x = 0; x < targetW; x++) {
-            const srcX = mirrorH ? targetW - 1 - x : x;
-            const srcIdx = (srcY * targetW + srcX) * 4;
+            const srcX = targetW - 1 - x;
+            const srcIdx = (y * targetW + srcX) * 4;
             const dstIdx = (y * targetW + x) * 3;
-            bgr[dstIdx] = rgba[srcIdx + 2];     // B
-            bgr[dstIdx + 1] = rgba[srcIdx + 1]; // G
-            bgr[dstIdx + 2] = rgba[srcIdx];     // R
+            bgr[dstIdx] = gammaLut[rgba[srcIdx + 2]];     // B
+            bgr[dstIdx + 1] = gammaLut[rgba[srcIdx + 1]]; // G
+            bgr[dstIdx + 2] = gammaLut[rgba[srcIdx]];     // R
           }
         }
         resolve(bgr);
@@ -150,7 +174,14 @@ export default function App() {
     setLog('正在轉換影像並傳送至印表機...');
     try {
       const spec = SIZE_SPECS[sizeKey];
-      const rgbBuffer = await convertToBgrBuffer(imageUrl, spec.width, spec.height, flipH, flipV);
+      const rgbBuffer = await convertToBgrBuffer(
+        imageUrl,
+        spec.width,
+        spec.height,
+        gamma,
+        brightness,
+        saturation
+      );
       const res = await window.dnpApi.printImage({
         rgbBuffer,
         width: spec.width,
@@ -226,41 +257,105 @@ export default function App() {
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800">
             <span className="text-xs text-slate-400">{currentSpec.hint}</span>
-            <div className="flex items-center gap-4">
-              <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={flipH}
-                  onChange={(e) => setFlipH(e.target.checked)}
-                  className="rounded border-slate-600"
-                />
-                水平翻轉
-              </label>
-              <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={flipV}
-                  onChange={(e) => setFlipV(e.target.checked)}
-                  className="rounded border-slate-600"
-                />
-                垂直翻轉
-              </label>
-              <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={matte}
-                  onChange={(e) => setMatte(e.target.checked)}
-                  className="rounded border-slate-600"
-                />
-                霧面保護膜 (Matte)
-              </label>
+            <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={matte}
+                onChange={(e) => setMatte(e.target.checked)}
+                className="rounded border-slate-600"
+              />
+              霧面保護膜 (Matte)
+            </label>
+          </div>
+        </div>
+
+        {/* 色彩補償微調（模擬驅動提亮與顯色） */}
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-200">2. 列印色彩補償</h2>
+              <p className="text-xs text-slate-400">
+                用來補償直連 USB 少了驅動 ICM 的亮度與飽和度落差（可與 Hot Folder 成品比對微調）
+              </p>
             </div>
+            <div className="flex gap-2">
+              <button
+                onClick={() => {
+                  setGamma(DEFAULT_COLOR_TUNING.gamma);
+                  setBrightness(DEFAULT_COLOR_TUNING.brightness);
+                  setSaturation(DEFAULT_COLOR_TUNING.saturation);
+                }}
+                className="px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
+              >
+                建議值
+              </button>
+              <button
+                onClick={() => {
+                  setGamma(1.0);
+                  setBrightness(1.0);
+                  setSaturation(1.0);
+                }}
+                className="px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-400 border border-slate-700"
+              >
+                原圖 (1.0)
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-1">
+            <label className="space-y-1">
+              <div className="flex justify-between text-xs">
+                <span className="text-slate-300">Gamma 提亮</span>
+                <span className="text-sky-400 font-mono">{gamma.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                min="0.80"
+                max="1.60"
+                step="0.02"
+                value={gamma}
+                onChange={(e) => setGamma( parseFloat(e.target.value) )}
+                className="w-full accent-sky-500"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <div className="flex justify-between text-xs">
+                <span className="text-slate-300">亮度 Brightness</span>
+                <span className="text-sky-400 font-mono">{Math.round(brightness * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min="0.80"
+                max="1.40"
+                step="0.02"
+                value={brightness}
+                onChange={(e) => setBrightness(parseFloat(e.target.value))}
+                className="w-full accent-sky-500"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <div className="flex justify-between text-xs">
+                <span className="text-slate-300">飽和度 Saturation</span>
+                <span className="text-sky-400 font-mono">{Math.round(saturation * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min="0.80"
+                max="1.50"
+                step="0.02"
+                value={saturation}
+                onChange={(e) => setSaturation(parseFloat(e.target.value))}
+                className="w-full accent-sky-500"
+              />
+            </label>
           </div>
         </div>
 
         {/* 上傳與預覽區 */}
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
-          <h2 className="text-sm font-semibold text-slate-200">2. 上傳照片</h2>
+          <h2 className="text-sm font-semibold text-slate-200">3. 上傳照片</h2>
           <input
             type="file"
             accept="image/*"
